@@ -2,7 +2,7 @@
 """Ingest one hour of node fills into the hl_trade_fills table.
 
 Reads the hourly node_fills file (one JSON record per line), keeps only the
-records whose ``builder`` matches the target address, flattens them and upserts
+records whose ``builder`` matches one of the target builder addresses, flattens them and upserts
 them into ``hl_trade_fills``.
 
 Intended to run once per hour from cron. With no arguments it processes the
@@ -33,9 +33,23 @@ except ImportError:  # pragma: no cover
 
 
 FILLS_DIR = os.environ.get("HL_FILLS_DIR", "/data/hyper/data/node_fills/hourly")
-BUILDER_ADDRESS = os.environ.get(
-    "HL_BUILDER_ADDRESS", "0xad9be64fd7a35d99a138b87cb212baefbcdcf045"
-).lower()
+DEFAULT_BUILDER_ADDRESSES = (
+    "0xad9be64fd7a35d99a138b87cb212baefbcdcf045",
+    "0x85f35d8b864139febf47c09a754e89505e33466a",
+)
+
+
+def parse_builder_addresses(raw: str | None) -> frozenset[str]:
+    """Parse a comma-separated list of builder addresses, falling back to defaults."""
+
+    if raw is None or not raw.strip():
+        return frozenset(addr.lower() for addr in DEFAULT_BUILDER_ADDRESSES)
+    return frozenset(addr.strip().lower() for addr in raw.split(",") if addr.strip())
+
+
+BUILDER_ADDRESSES = parse_builder_addresses(
+    os.environ.get("HL_BUILDER_ADDRESSES") or os.environ.get("HL_BUILDER_ADDRESS")
+)
 
 DB_HOST = os.environ.get("HL_DB_HOST")
 DB_PORT = os.environ.get("HL_DB_PORT", "3306")
@@ -91,7 +105,8 @@ def build_row(record: list) -> tuple | None:
     addr, obj = record
     if not isinstance(obj, dict):
         return None
-    if str(obj.get("builder", "")).lower() != BUILDER_ADDRESS:
+    builder = obj.get("builder")
+    if not isinstance(builder, str) or builder.lower() not in BUILDER_ADDRESSES:
         return None
 
     values = [addr]
@@ -192,7 +207,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     rows = parse_file(path)
-    print(f"Matched {len(rows)} record(s) for builder {BUILDER_ADDRESS}")
+    builders_display = ", ".join(sorted(BUILDER_ADDRESSES))
+    print(f"Matched {len(rows)} record(s) for builder(s) {builders_display}")
 
     if args.dry_run:
         print("Dry run: not writing to the database.")
