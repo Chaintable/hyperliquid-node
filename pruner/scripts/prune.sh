@@ -1,12 +1,16 @@
 #!/bin/bash
+set -u
+
 DATA_PATH="/home/hluser/hl/data"
+PRUNE_HOURS="${PRUNE_HOURS:-48}"
+ORDER_STATUSES_PRUNE_HOURS="${ORDER_STATUSES_PRUNE_HOURS:-}"
 
 # Folders to exclude from pruning
 # Example: EXCLUDES=("visor_child_stderr" "rate_limited_ips" "node_logs")
 EXCLUDES=("visor_child_stderr")
 
 # Log startup for debugging
-echo "$(date): Prune script started" >> /proc/1/fd/1
+echo "$(date): Prune script started (PRUNE_HOURS=${PRUNE_HOURS}, ORDER_STATUSES_PRUNE_HOURS=${ORDER_STATUSES_PRUNE_HOURS:-default})" >> /proc/1/fd/1
 
 # Check if data directory exists
 if [ ! -d "$DATA_PATH" ]; then
@@ -21,15 +25,21 @@ size_before=$(du -sh "$DATA_PATH" | cut -f1)
 files_before=$(find "$DATA_PATH" -type f | wc -l)
 echo "$(date): Size before pruning: $size_before with $files_before files" >> /proc/1/fd/1
 
+# Optional tighter retention for high-volume node_order_statuses_by_block (~23 GB/hour).
+if [ -n "$ORDER_STATUSES_PRUNE_HOURS" ] && [ -d "$DATA_PATH/node_order_statuses_by_block" ]; then
+    ORDER_MINS=$((60 * ORDER_STATUSES_PRUNE_HOURS))
+    find "$DATA_PATH/node_order_statuses_by_block" -mindepth 1 -type f -mmin +$ORDER_MINS -exec rm {} +
+fi
+
 # Build the -prune arguments for excluding directories
 PRUNE_ARGS=()
 for dir in "${EXCLUDES[@]}"; do
     PRUNE_ARGS+=(-path "*/$dir" -prune -o)
 done
 
-# Delete data older than 48 hours = 60 minutes * 48 hours
-HOURS=$((60*48))
-find "$DATA_PATH" -mindepth 1 "${PRUNE_ARGS[@]}" -type f -mmin +$HOURS -exec rm {} +
+# Delete remaining data older than PRUNE_HOURS
+MINUTES=$((60 * PRUNE_HOURS))
+find "$DATA_PATH" -mindepth 1 "${PRUNE_ARGS[@]}" -type f -mmin +$MINUTES -exec rm {} +
 
 # Get directory size after pruning
 size_after=$(du -sh "$DATA_PATH" | cut -f1)
