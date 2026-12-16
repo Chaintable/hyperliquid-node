@@ -126,6 +126,27 @@ curl -s http://localhost:9108/healthz
 curl -s http://localhost:9108/metrics
 ```
 
+## Inspecting Topic Messages by Offset
+
+Use `collector/inspect_topic.py` from your workstation (after `aws login`)—it signs a short-lived MSK IAM token locally and queries MSK via `hyper-s3`'s `hyperliquid-node-collector` Docker image (without storing credentials on `hyper-s3`):
+
+```bash
+# Pick 1 exact message at partition 5, offset 0 (pretty-printed JSON)
+uv run collector/inspect_topic.py hl_trade_fills -p 5 -o 0 -n 1 --pretty
+
+# Pick 10 messages starting at offset 100 on partition 5
+uv run collector/inspect_topic.py hl_order_statuses -p 5 -o 100 -n 10
+
+# Tail the latest 5 messages across all partitions
+uv run collector/inspect_topic.py hl_trade_fills -n 5
+
+# Check partition low/high watermarks and counts only
+uv run collector/inspect_topic.py hl_order_statuses --watermarks-only
+
+# Output raw JSON lines (for piping to jq)
+uv run collector/inspect_topic.py hl_trade_fills -p 5 -o 0 -n 5 --raw | jq .
+```
+
 ## Running Unit Tests
 
 ```bash

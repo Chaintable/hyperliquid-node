@@ -29,6 +29,7 @@ from collector.config import (
     validate_runtime_config,
 )
 from collector.filtering import extract_matched_events
+from collector.inspect_topic import build_parser, compute_fetch_range
 from collector.metrics import MetricsRegistry
 from collector.publisher import BatchPublishResult, EventMessage
 from collector.tailer import (
@@ -740,6 +741,26 @@ class CollectorUnitTests(unittest.TestCase):
         self.assertIn('hl_collector_events_matched_total{stream="fills"} 1', prom)
         self.assertIn('hl_collector_blocks_filtered_out_total{stream="fills"} 1', prom)
         self.assertIn('hl_collector_last_block_number{stream="fills"} 12346', prom)
+
+    def test_inspect_topic_fetch_range_and_cli_args(self) -> None:
+        # Exact offset
+        self.assertEqual(compute_fetch_range(0, 100, offset=50, limit=5, from_beginning=False), (50, 5))
+        self.assertEqual(compute_fetch_range(0, 100, offset=98, limit=5, from_beginning=False), (98, 2))
+        self.assertEqual(compute_fetch_range(0, 100, offset=100, limit=5, from_beginning=False), (100, 0))
+        # Latest N (default)
+        self.assertEqual(compute_fetch_range(0, 100, offset=None, limit=5, from_beginning=False), (95, 5))
+        self.assertEqual(compute_fetch_range(10, 13, offset=None, limit=5, from_beginning=False), (10, 3))
+        # From beginning
+        self.assertEqual(compute_fetch_range(10, 100, offset=None, limit=5, from_beginning=True), (10, 5))
+        # Empty partition
+        self.assertEqual(compute_fetch_range(5, 5, offset=None, limit=5, from_beginning=False), (5, 0))
+
+        args = build_parser().parse_args(["hl_trade_fills", "-p", "5", "-o", "10", "-n", "3", "--pretty"])
+        self.assertEqual(args.topic, "hl_trade_fills")
+        self.assertEqual(args.partition, 5)
+        self.assertEqual(args.offset, 10)
+        self.assertEqual(args.limit, 3)
+        self.assertTrue(args.pretty)
 
 
 if __name__ == "__main__":
