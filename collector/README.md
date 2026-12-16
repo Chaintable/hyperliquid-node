@@ -126,9 +126,39 @@ curl -s http://localhost:9108/healthz
 curl -s http://localhost:9108/metrics
 ```
 
-## Inspecting Topic Messages by Offset
+## Inspecting Topic Messages (`inspect_topic.py`)
 
-Use `collector/inspect_topic.py` from your workstation (after `aws login`)—it signs a short-lived MSK IAM token locally and queries MSK via `hyper-s3`'s `hyperliquid-node-collector` Docker image (without storing credentials on `hyper-s3`):
+`collector/inspect_topic.py` lets you inspect partition watermarks and pick messages by partition/offset from any of the four MSK topics (`hl_trade_fills`, `hl_order_statuses`, `hl_misc_events`, `hl_user_addresses`).
+
+### How It Works & Prerequisites
+
+- **From your workstation (default SSH-jump mode):**
+  - Requires `uv`, an active `aws login` session with `msk-rabby-hyperliquid-trading-data-admin` (or read permission), and SSH access to `hyper-s3`.
+  - Signs a short-lived MSK IAM OAuth token locally and pipes it over stdin into `hyper-s3`'s `hyperliquid-node-collector` Docker image (zero AWS credentials are written to `hyper-s3`).
+- **Directly inside the VPC (`--local`):**
+  - Connects straight to MSK port `9098` without SSH, using the host/pod's IAM role (IMDSv2/IRSA).
+
+### CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `topic` | *(required)* | Kafka topic (`hl_trade_fills`, `hl_order_statuses`, `hl_misc_events`, `hl_user_addresses`) |
+| `-p`, `--partition INT` | all partitions | Inspect only this partition ID |
+| `-o`, `--offset INT` | latest `-n` | Start reading at this exact offset (clamped to `[low, high)`) |
+| `-n`, `--limit INT` | `5` | Maximum number of messages to print per partition |
+| `--from-beginning` | `false` | Start from each partition's earliest offset (ignored if `--offset` is set) |
+| `--watermarks-only` | `false` | Show each partition's `low`, `high`, and `count` without reading messages |
+| `--key-filter STR` | *(none)* | Only print messages whose key contains this string/address (case-insensitive) |
+| `--pretty` | `false` | Pretty-print JSON message values |
+| `--raw` | `false` | Print raw JSON values only (one per line, for piping to `jq`) |
+| `--local` | `false` | Connect directly to MSK from the current host (no SSH hop) |
+| `--ssh-host HOST` | `hyper-s3` | SSH host inside the VPC used to reach private MSK |
+| `--docker-image IMG` | `hyperliquid-node-collector` | Docker image on `--ssh-host` with `confluent-kafka` installed |
+| `--bootstrap ADDRS` | MSK `:9098` brokers | Override Kafka bootstrap servers |
+| `--region REGION` | `ap-northeast-1` | AWS region for MSK IAM token signing |
+| `--timeout SEC` | `5.0` | Poll timeout per partition in seconds |
+
+### Examples
 
 ```bash
 # Pick 1 exact message at partition 5, offset 0 (pretty-printed JSON)
@@ -140,11 +170,17 @@ uv run collector/inspect_topic.py hl_order_statuses -p 5 -o 100 -n 10
 # Tail the latest 5 messages across all partitions
 uv run collector/inspect_topic.py hl_trade_fills -n 5
 
+# Inspect all messages in hl_user_addresses from offset 0
+uv run collector/inspect_topic.py hl_user_addresses --from-beginning -n 50 --pretty
+
 # Check partition low/high watermarks and counts only
 uv run collector/inspect_topic.py hl_order_statuses --watermarks-only
 
-# Output raw JSON lines (for piping to jq)
-uv run collector/inspect_topic.py hl_trade_fills -p 5 -o 0 -n 5 --raw | jq .
+# Filter by user address and pipe raw JSON to jq
+uv run collector/inspect_topic.py hl_trade_fills -p 5 -o 0 -n 5 --key-filter 0x3e78 --raw | jq .
+
+# Run directly inside the VPC (e.g. from an EKS pod or VPC host with IAM read role)
+python3 -m collector.inspect_topic hl_user_addresses --local --from-beginning
 ```
 
 ## Running Unit Tests
