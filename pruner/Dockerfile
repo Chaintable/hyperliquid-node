@@ -19,5 +19,5 @@ COPY cron/ /etc/
 RUN chmod 0644 /etc/cron.d/* && \
     chmod +x /home/$USERNAME/scripts/* && chown -R $USERNAME:$USERNAME /home/$USERNAME/scripts
 
-# Start cron service directly
-CMD ["bash", "-c", "crontab /etc/cron.d/prune && /usr/sbin/cron -f -L 15"]
+# Render crontab from env vars (defaults preserve 0 3 * * * and 48h retention) and start cron.
+CMD ["bash", "-c", "printf '%s /bin/bash -c \"PRUNE_HOURS=%s ORDER_STATUSES_PRUNE_HOURS=%s /home/hluser/scripts/prune.sh > /proc/1/fd/1 2>&1\"\n' \"${PRUNE_CRON:-0 3 * * *}\" \"${PRUNE_HOURS:-48}\" \"${ORDER_STATUSES_PRUNE_HOURS:-}\" > /etc/cron.d/prune && chmod 0644 /etc/cron.d/prune && crontab /etc/cron.d/prune && /usr/sbin/cron -f -L 15"]

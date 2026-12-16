@@ -44,6 +44,11 @@ services:
       - hyperliquid
     restart: unless-stopped
     build: ./pruner
+    environment:
+      # Run twice daily (03:00 & 15:00 UTC); keep 12-24h of order_statuses (~23 GB/h) and 24-36h of other data.
+      - PRUNE_CRON=0 3,15 * * *
+      - PRUNE_HOURS=24
+      - ORDER_STATUSES_PRUNE_HOURS=12
     volumes:
       - /data/hyper:/home/hluser/hl
 
