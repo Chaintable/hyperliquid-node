@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from collector.addresses import (
+    AddressUpdate,
     WatchedAddressStore,
     normalize_address,
     parse_address_message,
@@ -405,54 +406,107 @@ class CollectorUnitTests(unittest.TestCase):
         self.assertEqual(normalize_address(upper_a), USER_A)
         self.assertIsNone(normalize_address("not-an-address"))
 
+        # Primary production format: {"version": ms, "action": "add"|"remove", "user_addr": "0x..."}
+        self.assertEqual(
+            parse_address_message(
+                USER_A.encode(),
+                json.dumps({"version": 1765874939000, "action": "add", "user_addr": upper_a}).encode(),
+            ),
+            AddressUpdate(action="add", addresses=[USER_A], version=1765874939000),
+        )
+        self.assertEqual(
+            parse_address_message(
+                USER_A.encode(),
+                json.dumps({"version": 1765874945000, "action": "remove", "user_addr": USER_A}).encode(),
+            ),
+            AddressUpdate(action="remove", addresses=[USER_A], version=1765874945000),
+        )
+        # Alternative keys
         self.assertEqual(
             parse_address_message(None, json.dumps({"action": "add", "address": upper_a}).encode()),
-            ("add", [USER_A]),
+            AddressUpdate(action="add", addresses=[USER_A], version=None),
         )
         self.assertEqual(
             parse_address_message(None, json.dumps({"op": "delete", "users": [USER_A, USER_B]}).encode()),
-            ("remove", [USER_A, USER_B]),
+            AddressUpdate(action="remove", addresses=[USER_A, USER_B], version=None),
         )
         self.assertEqual(
             parse_address_message(None, json.dumps({"action": "replace", "addresses": [USER_C]}).encode()),
-            ("replace", [USER_C]),
+            AddressUpdate(action="replace", addresses=[USER_C], version=None),
         )
         self.assertEqual(
             parse_address_message(None, json.dumps({"action": "replace", "addresses": []}).encode()),
-            ("replace", []),
+            AddressUpdate(action="replace", addresses=[], version=None),
         )
         self.assertEqual(
             parse_address_message(USER_A.encode(), None),
-            ("remove", [USER_A]),
+            AddressUpdate(action="remove", addresses=[USER_A], version=None),
         )
         self.assertEqual(
             parse_address_message(USER_A.encode(), b""),
-            ("remove", [USER_A]),
+            AddressUpdate(action="remove", addresses=[USER_A], version=None),
         )
-        self.assertEqual(parse_address_message(None, USER_B.encode()), ("add", [USER_B]))
+        self.assertEqual(
+            parse_address_message(None, USER_B.encode()),
+            AddressUpdate(action="add", addresses=[USER_B], version=None),
+        )
         self.assertEqual(
             parse_address_message(None, json.dumps([USER_A, "invalid", USER_C]).encode()),
-            ("add", [USER_A, USER_C]),
+            AddressUpdate(action="add", addresses=[USER_A, USER_C], version=None),
         )
         self.assertIsNone(parse_address_message(None, b"garbage"))
         self.assertIsNone(parse_address_message(None, json.dumps({"action": "unknown", "address": USER_A}).encode()))
 
-    def test_watched_address_store_persistence_and_mutations(self) -> None:
+    def test_watched_address_store_persistence_and_version_dedup(self) -> None:
         store1 = WatchedAddressStore(self.cp_dir)
         self.assertEqual(store1.snapshot(), frozenset())
 
-        self.assertTrue(store1.apply_update("add", [USER_A, USER_B], partition=0, next_offset=10))
-        self.assertFalse(store1.apply_update("add", [USER_A], partition=0, next_offset=11))
-        self.assertEqual(store1.snapshot(), frozenset({USER_A, USER_B}))
-
-        self.assertTrue(store1.apply_update("remove", [USER_A], partition=0, next_offset=12))
+        # Add USER_A at version 1000, remove at version 2000.
+        self.assertEqual(
+            store1.apply_update("add", [USER_A], version=1000, partition=0, next_offset=10),
+            (True, 0),
+        )
+        self.assertEqual(
+            store1.apply_update("add", [USER_B], version=1000, partition=0, next_offset=11),
+            (True, 0),
+        )
+        self.assertEqual(
+            store1.apply_update("remove", [USER_A], version=2000, partition=0, next_offset=12),
+            (True, 0),
+        )
         self.assertEqual(store1.snapshot(), frozenset({USER_B}))
 
+        # Late/out-of-order add for USER_A with version 1500 (< 2000) MUST be dropped!
+        self.assertEqual(
+            store1.apply_update("add", [USER_A], version=1500, partition=0, next_offset=13),
+            (False, 1),
+        )
+        self.assertEqual(store1.snapshot(), frozenset({USER_B}))
+
+        # Reload from disk simulates collector restart — versions MUST survive restart!
         store2 = WatchedAddressStore(self.cp_dir)
         self.assertEqual(store2.snapshot(), frozenset({USER_B}))
-        self.assertEqual(store2.saved_offsets(), {0: 12})
+        self.assertEqual(store2.saved_offsets(), {0: 13})
+        self.assertEqual(store2.version_for(USER_A), 2000)
 
-        self.assertTrue(store2.apply_update("replace", [USER_C], partition=0, next_offset=13))
+        # Stale add (1999 < 2000) still dropped after restart!
+        self.assertEqual(
+            store2.apply_update("add", [USER_A], version=1999, partition=0, next_offset=14),
+            (False, 1),
+        )
+        self.assertEqual(store2.snapshot(), frozenset({USER_B}))
+
+        # Newer add (2500 > 2000) succeeds!
+        self.assertEqual(
+            store2.apply_update("add", [USER_A], version=2500, partition=0, next_offset=15),
+            (True, 0),
+        )
+        self.assertEqual(store2.snapshot(), frozenset({USER_A, USER_B}))
+
+        self.assertEqual(
+            store2.apply_update("replace", [USER_C], version=3000, partition=0, next_offset=16),
+            (True, 0),
+        )
         self.assertEqual(store2.snapshot(), frozenset({USER_C}))
 
     def test_per_event_extraction_fills_orders_and_misc(self) -> None:

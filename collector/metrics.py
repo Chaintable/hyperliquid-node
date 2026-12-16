@@ -38,6 +38,7 @@ class MetricsRegistry:
         self._watched_users_count: int = 0
         self._address_updates: dict[str, int] = {"add": 0, "remove": 0, "replace": 0}
         self._address_parse_errors: int = 0
+        self._address_stale_dropped: int = 0
         self._started_at = time.time()
 
     def set_alive(self, stream: str, alive: bool) -> None:
@@ -59,6 +60,10 @@ class MetricsRegistry:
     def inc_address_parse_error(self) -> None:
         with self._lock:
             self._address_parse_errors += 1
+
+    def inc_address_stale_dropped(self, count: int = 1) -> None:
+        with self._lock:
+            self._address_stale_dropped += count
 
     def record_published(
         self,
@@ -131,6 +136,7 @@ class MetricsRegistry:
             watched_count = self._watched_users_count
             addr_updates = dict(self._address_updates)
             addr_errors = self._address_parse_errors
+            addr_stale = self._address_stale_dropped
 
         now = time.time()
         lines: list[str] = [
@@ -143,6 +149,9 @@ class MetricsRegistry:
             "# HELP hl_collector_address_parse_errors_total Total malformed messages on the concerned-users topic.",
             "# TYPE hl_collector_address_parse_errors_total counter",
             f"hl_collector_address_parse_errors_total {addr_errors}",
+            "# HELP hl_collector_address_stale_dropped_total Total stale/out-of-order address updates dropped by version.",
+            "# TYPE hl_collector_address_stale_dropped_total counter",
+            f"hl_collector_address_stale_dropped_total {addr_stale}",
             "# HELP hl_collector_address_updates_total Total address updates consumed by action.",
             "# TYPE hl_collector_address_updates_total counter",
         ]

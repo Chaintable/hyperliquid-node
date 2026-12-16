@@ -31,12 +31,14 @@ On startup, the collector uses **direct partition assignment** (`assign()`, no b
 
 ### Accepted Message Formats (all addresses normalized to lowercase)
 
-- **JSON object (recommended):**
-  - Add one or many: `{"action": "add", "address": "0x..."}` or `{"action": "add", "addresses": ["0x...", ...]}` (`op`/`type` and `user`/`users` also accepted; `action` defaults to `"add"`).
-  - Remove one or many: `{"action": "remove", "address": "0x..."}` (`"delete"` / `"unsubscribe"` also accepted).
-  - Full replace: `{"action": "replace", "addresses": ["0x...", ...]}`.
-- **Compacted-topic tombstone:** Kafka key = `"0x..."` with empty/`null` value removes that address.
-- **Plain string / JSON array:** `"0x..."` or `["0x...", ...]` adds address(es).
+- **Primary production format:**
+  - Key: `"0x..."` (lowercase user address)
+  - Value: `{"version": 1765874939000, "action": "add" | "remove", "user_addr": "0x..."}`
+  - `version` (millisecond timestamp) is persisted per address in `watched_users.json`; late/out-of-order messages with `version < last_version` for that address are dropped and counted in `hl_collector_address_stale_dropped_total`.
+- **Also supported:**
+  - Batch/alternative JSON fields (`address`/`user`, `addresses`/`users`/`user_addrs`, `op`/`type`, `replace` snapshot).
+  - Compacted-topic tombstone: Kafka key = `"0x..."` with empty/`null` value removes that address.
+  - Plain string / JSON array: `"0x..."` or `["0x...", ...]` adds address(es).
 
 ## Output Kafka Topics, Partitioning & Event Payload
 

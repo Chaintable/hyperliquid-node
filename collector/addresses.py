@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
@@ -20,6 +21,15 @@ logger = logging.getLogger(__name__)
 _ETH_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
+@dataclass(frozen=True)
+class AddressUpdate:
+    """Parsed mutation from the hl_user_addresses Kafka topic."""
+
+    action: str  # "add", "remove", or "replace"
+    addresses: list[str]  # Normalized lowercase 0x... addresses
+    version: int | None = None  # Millisecond timestamp for dropping late/stale messages
+
+
 def normalize_address(raw: object) -> str | None:
     """Validate and lowercase an EVM/Hyperliquid 0x wallet address."""
     if not isinstance(raw, str):
@@ -30,27 +40,38 @@ def normalize_address(raw: object) -> str | None:
     return addr.lower()
 
 
+def _parse_version(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
 def parse_address_message(
     key: bytes | None, value: bytes | None
-) -> tuple[str, list[str]] | None:
-    """Parse a Kafka message from the concerned-users topic.
+) -> AddressUpdate | None:
+    """Parse a Kafka message from hl_user_addresses.
 
-    Supported formats:
-      1. Kafka tombstone (value is None or empty) with 0x address in key -> ("remove", [key_addr])
-      2. Plain 0x address string in value -> ("add", [addr])
-      3. JSON list of addresses ["0x...", ...] -> ("add", [...])
-      4. JSON object:
-         - {"action": "add"|"remove"|"delete"|"replace", "address": "0x..."}
-         - {"action": "add"|"remove"|"replace", "addresses": ["0x...", ...]}
-         - Also accepts "op"/"type" for action and "user"/"users" for address(es).
-         - Defaults action to "add" if omitted; falls back to key if no address in value.
+    Primary production format:
+      key:   "0x..." (lowercase address)
+      value: {"version": 1765874939000, "action": "add" | "remove", "user_addr": "0x..."}
+
+    Also supports:
+      - Kafka tombstone (value is None or empty) with 0x address in key -> remove
+      - Plain 0x address string in value -> add
+      - JSON list of addresses ["0x...", ...] -> add
+      - Alternative JSON keys ("address"/"user", "addresses"/"users"/"user_addrs",
+        "op"/"type", "delete"/"unsubscribe", "replace"/"snapshot").
     """
     key_addr = normalize_address(key.decode("utf-8", errors="ignore")) if key else None
 
-    # Format 1: Compacted-topic tombstone.
+    # Compacted-topic tombstone.
     if value is None or not value.strip():
         if key_addr:
-            return "remove", [key_addr]
+            return AddressUpdate(action="remove", addresses=[key_addr], version=None)
         return None
 
     try:
@@ -58,29 +79,28 @@ def parse_address_message(
     except UnicodeDecodeError:
         return None
 
-    # Format 2: Plain 0x address string.
+    # Plain 0x address string.
     plain = normalize_address(text)
     if plain is not None:
-        return "add", [plain]
+        return AddressUpdate(action="add", addresses=[plain], version=None)
 
     try:
         obj = json.loads(text)
     except ValueError:
         return None
 
-    # Format 3: JSON list of addresses.
+    # JSON list of addresses.
     if isinstance(obj, list):
         addrs = [a for item in obj if (a := normalize_address(item)) is not None]
-        return ("add", addrs) if addrs else None
+        return AddressUpdate(action="add", addresses=addrs, version=None) if addrs else None
 
     if isinstance(obj, str):
         addr = normalize_address(obj)
-        return ("add", [addr]) if addr else None
+        return AddressUpdate(action="add", addresses=[addr], version=None) if addr else None
 
     if not isinstance(obj, dict):
         return None
 
-    # Format 4: Structured JSON object.
     raw_action = obj.get("action") or obj.get("op") or obj.get("type") or "add"
     if not isinstance(raw_action, str):
         return None
@@ -94,13 +114,15 @@ def parse_address_message(
     else:
         return None
 
+    version = _parse_version(obj.get("version"))
+
     addrs: list[str] = []
-    for single_key in ("address", "user"):
+    for single_key in ("user_addr", "address", "user"):
         if single_key in obj:
             norm = normalize_address(obj[single_key])
             if norm:
                 addrs.append(norm)
-    for list_key in ("addresses", "users"):
+    for list_key in ("user_addrs", "addresses", "users"):
         raw_list = obj.get(list_key)
         if isinstance(raw_list, list):
             for item in raw_list:
@@ -115,7 +137,7 @@ def parse_address_message(
     if not addrs and action != "replace":
         return None
 
-    return action, addrs
+    return AddressUpdate(action=action, addresses=addrs, version=version)
 
 
 class AddressSnapshotProvider(Protocol):
@@ -125,7 +147,7 @@ class AddressSnapshotProvider(Protocol):
 
 
 class WatchedAddressStore:
-    """Thread-safe watched user address set with atomic disk persistence."""
+    """Thread-safe watched user address set with per-address version guard and disk persistence."""
 
     def __init__(self, checkpoint_dir: str | Path, filename: str = "watched_users.json") -> None:
         self._dir = Path(checkpoint_dir)
@@ -134,6 +156,7 @@ class WatchedAddressStore:
         self._lock = threading.Lock()
         self._mutable: set[str] = set()
         self._addresses: frozenset[str] = frozenset()
+        self._versions: dict[str, int] = {}
         self._offsets: dict[int, int] = {}
         self._load()
 
@@ -145,6 +168,10 @@ class WatchedAddressStore:
         with self._lock:
             return dict(self._offsets)
 
+    def version_for(self, address: str) -> int | None:
+        with self._lock:
+            return self._versions.get(address.lower())
+
     def count(self) -> int:
         return len(self._addresses)
 
@@ -152,28 +179,50 @@ class WatchedAddressStore:
         self,
         action: str,
         addresses: list[str],
+        version: int | None = None,
         partition: int | None = None,
         next_offset: int | None = None,
         persist: bool = True,
-    ) -> bool:
-        """Apply an add/remove/replace mutation and optionally persist to disk.
+    ) -> tuple[bool, int]:
+        """Apply an add/remove/replace mutation respecting per-address version timestamps.
 
-        Returns True if the watched set changed.
+        Returns (set_changed, stale_dropped_count).
         """
         with self._lock:
             changed = False
+            stale_dropped = 0
+
             if action == "add":
-                before = len(self._mutable)
-                self._mutable.update(addresses)
-                changed = len(self._mutable) != before
+                for addr in addresses:
+                    if version is not None:
+                        prev_ver = self._versions.get(addr)
+                        if prev_ver is not None and version < prev_ver:
+                            stale_dropped += 1
+                            continue
+                        self._versions[addr] = version
+                    if addr not in self._mutable:
+                        self._mutable.add(addr)
+                        changed = True
             elif action == "remove":
-                before = len(self._mutable)
-                self._mutable.difference_update(addresses)
-                changed = len(self._mutable) != before
+                for addr in addresses:
+                    if version is not None:
+                        prev_ver = self._versions.get(addr)
+                        if prev_ver is not None and version < prev_ver:
+                            stale_dropped += 1
+                            continue
+                        self._versions[addr] = version
+                    if addr in self._mutable:
+                        self._mutable.discard(addr)
+                        changed = True
             elif action == "replace":
                 new_set = set(addresses)
                 changed = new_set != self._mutable
                 self._mutable = new_set
+                if version is not None:
+                    for addr in addresses:
+                        prev_ver = self._versions.get(addr)
+                        if prev_ver is None or version >= prev_ver:
+                            self._versions[addr] = version
             else:
                 raise ValueError(f"Unknown address action: {action!r}")
 
@@ -183,7 +232,7 @@ class WatchedAddressStore:
                 self._offsets[partition] = next_offset
             if persist:
                 self._save_locked()
-            return changed
+            return changed, stale_dropped
 
     def record_offset(self, partition: int, next_offset: int, persist: bool = False) -> None:
         with self._lock:
@@ -202,14 +251,24 @@ class WatchedAddressStore:
             data = json.load(fh)
         raw_addrs = data.get("addresses", [])
         loaded = {a for item in raw_addrs if (a := normalize_address(item)) is not None}
+        raw_versions = data.get("versions", {})
+        versions: dict[str, int] = {}
+        if isinstance(raw_versions, dict):
+            for k, v in raw_versions.items():
+                addr = normalize_address(k)
+                ver = _parse_version(v)
+                if addr is not None and ver is not None:
+                    versions[addr] = ver
         raw_offsets = data.get("offsets", {})
         offsets = {int(k): int(v) for k, v in raw_offsets.items()}
         self._mutable = loaded
         self._addresses = frozenset(loaded)
+        self._versions = versions
         self._offsets = offsets
         logger.info(
-            "Loaded %d watched user address(es) from %s (offsets=%s)",
+            "Loaded %d watched user address(es) and %d version(s) from %s (offsets=%s)",
             len(self._addresses),
+            len(self._versions),
             self._path,
             self._offsets,
         )
@@ -218,6 +277,7 @@ class WatchedAddressStore:
         tmp = self._dir / f".{self._path.name}.tmp.{os.getpid()}"
         payload = {
             "addresses": sorted(self._mutable),
+            "versions": {k: v for k, v in sorted(self._versions.items())},
             "offsets": {str(p): off for p, off in sorted(self._offsets.items())},
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -268,12 +328,11 @@ class KafkaAddressConsumer:
 
     def bootstrap(self) -> None:
         """Assign all partitions and catch up to current high watermarks before tailers start."""
-        from confluent_kafka import KafkaError, TopicPartition
+        from confluent_kafka import KafkaError
 
         self._consumer = self._build_consumer()
         target_highs = self._assign_all_partitions()
 
-        # Partitions that already have saved offset >= high watermark (or empty) are caught up.
         saved = self._store.saved_offsets()
         pending: dict[int, int] = {
             p: high
@@ -345,7 +404,6 @@ class KafkaAddressConsumer:
                         self._handle_message(msg, persist=False)
                         dirty = True
 
-                # Persist promptly when idle or at least once per second under bursts.
                 if dirty and (msg is None or (now - last_persist) >= 1.0):
                     self._store.persist()
                     dirty = False
@@ -375,7 +433,9 @@ class KafkaAddressConsumer:
         topic_md = md.topics.get(self._topic)
         if topic_md is None or topic_md.error is not None:
             err = topic_md.error if topic_md is not None else "topic not found"
-            raise RuntimeError(f"Failed to fetch metadata for address topic {self._topic!r}: {err}")
+            raise RuntimeError(
+                f"Failed to fetch metadata for address topic {self._topic!r}: {err}"
+            )
 
         saved = self._store.saved_offsets()
         assignments: list[TopicPartition] = []
@@ -415,7 +475,6 @@ class KafkaAddressConsumer:
             if not new_pids:
                 return
 
-            # Preserve current positions for already-assigned partitions and add new ones at offset 0.
             existing = self._consumer.position(
                 [TopicPartition(self._topic, p) for p in sorted(self._assigned_partitions)]
             )
@@ -446,21 +505,32 @@ class KafkaAddressConsumer:
             )
             return
 
-        action, addresses = parsed
-        changed = self._store.apply_update(
-            action=action,
-            addresses=addresses,
+        changed, stale_dropped = self._store.apply_update(
+            action=parsed.action,
+            addresses=parsed.addresses,
+            version=parsed.version,
             partition=partition,
             next_offset=next_offset,
             persist=persist,
         )
-        self._metrics.inc_address_update(action)
+        if stale_dropped > 0:
+            self._metrics.inc_address_stale_dropped(stale_dropped)
+            logger.info(
+                "Dropped %d stale address update(s): action=%s version=%s partition=%d offset=%d",
+                stale_dropped,
+                parsed.action,
+                parsed.version,
+                partition,
+                msg.offset(),
+            )
+        self._metrics.inc_address_update(parsed.action)
         self._metrics.set_watched_users_count(self._store.count())
         if changed:
             logger.info(
-                "Updated watched users: action=%s count=%d total_watched=%d partition=%d offset=%d",
-                action,
-                len(addresses),
+                "Updated watched users: action=%s count=%d version=%s total_watched=%d partition=%d offset=%d",
+                parsed.action,
+                len(parsed.addresses),
+                parsed.version,
                 self._store.count(),
                 partition,
                 msg.offset(),
