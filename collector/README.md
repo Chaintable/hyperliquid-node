@@ -1,0 +1,129 @@
+# HyperCore Kafka Collector
+
+Sidecar Python service that:
+1. Consumes **concerned user addresses** from `hl_user_addresses` and maintains an in-memory + disk-persisted watch set.
+2. Tails HyperCore (`hl-node`) `--batch-by-block` hourly output files on disk.
+3. Filters and unpacks each block into **individual per-event Kafka messages** (1 message = 1 event), partitioned by lowercase `user` address across 6 partitions.
+
+## Expected Node Flags (`hyper-s3`)
+
+Run `hl-visor run-non-validator` with:
+
+```text
+--write-fills
+--write-order-statuses
+--write-misc-events
+--batch-by-block
+--disable-output-file-buffering
+```
+
+This writes hourly files (one JSON block object per line) under:
+- `/data/hyper/data/node_fills_by_block/hourly/{YYYYMMDD}/{0..23}`
+- `/data/hyper/data/node_order_statuses_by_block/hourly/{YYYYMMDD}/{0..23}`
+- `/data/hyper/data/misc_events_by_block/hourly/{YYYYMMDD}/{0..23}`
+
+## Concerned Users Input Topic (`hl_user_addresses`)
+
+On startup, the collector uses **direct partition assignment** (`assign()`, no broker-side consumer group) paired with a local atomic snapshot (`/var/lib/hl-collector/checkpoints/watched_users.json`):
+- **Bootstrap:** Catches up every partition of `hl_user_addresses` from saved offsets (or offset `0` on first run) to current high watermarks **before** starting the file tailers, ensuring no events are missed on restart.
+- **Live updates:** Stays subscribed in the background to dynamically add/remove addresses with zero lock contention on the tailer hot path.
+- Works with both **log-compacted** (`cleanup.policy=compact`) and **time-retained** Kafka topics.
+
+### Accepted Message Formats (all addresses normalized to lowercase)
+
+- **JSON object (recommended):**
+  - Add one or many: `{"action": "add", "address": "0x..."}` or `{"action": "add", "addresses": ["0x...", ...]}` (`op`/`type` and `user`/`users` also accepted; `action` defaults to `"add"`).
+  - Remove one or many: `{"action": "remove", "address": "0x..."}` (`"delete"` / `"unsubscribe"` also accepted).
+  - Full replace: `{"action": "replace", "addresses": ["0x...", ...]}`.
+- **Compacted-topic tombstone:** Kafka key = `"0x..."` with empty/`null` value removes that address.
+- **Plain string / JSON array:** `"0x..."` or `["0x...", ...]` adds address(es).
+
+## Output Kafka Topics, Partitioning & Event Payload
+
+| Stream | Source Subdir | Default Topic | Partitions | Partition Key | Matched Fields |
+|---|---|---|---|---|---|
+| `fills` | `node_fills_by_block` | `hl_trade_fills` | 6 | `user` (`0x...` lowercase) | `event[0]` (fill owner; HyperCore emits separate entries for both counterparties) |
+| `order_statuses` | `node_order_statuses_by_block` | `hl_order_statuses` | 6 | `user` (`0x...` lowercase) | `event.user` |
+| `misc_events` | `misc_events_by_block` | `hl_misc_events` | 6 | `user` (`0x...` lowercase) | `LedgerUpdate.users` / `delta.{user,destination,liquidatedUser,vault}` (emits 1 message per matched user), `CDeposit`/`CWithdrawal`/`Delegation.user`, `Funding.deltas[].user` (split per matched user with only that user's deltas), `ValidatorRewards` |
+
+### Message Format (1 Kafka message = 1 event)
+
+- **Kafka Key:** UTF-8 lowercase `user` address (e.g. `b"0x1111...1111"`). Kafka's producer partitioner hashes this key deterministically onto one of the 6 partitions, preserving strict chronological order per user while allowing up to 6 parallel consumers.
+- **Kafka Headers:** `stream`, `user`, `block_number`, `event_index`, `block_time`.
+- **Kafka Value (JSON):**
+  ```json
+  {
+    "block_number": 845123456,
+    "block_time": "2026-12-15T07:12:34.123456789",
+    "local_time": "2026-12-15T07:12:34.210543120",
+    "user": "0x1111111111111111111111111111111111111111",
+    "event": { ... }
+  }
+  ```
+  - For `hl_trade_fills`: `event` is the fill object (`coin`, `px`, `sz`, `side`, `dir`, `closedPnl`, `oid`, `tid`, `liquidation`, ...).
+  - For `hl_order_statuses`: `event` is the order status object (`time`, `user`, `hash`, `status`, `order`, ...).
+  - For `hl_misc_events`: `event` is the misc event object (`time`, `hash`, `inner`, ...), with `Funding.deltas` trimmed to only `user`'s deltas.
+
+## Restart, Rollover & Gap Handling
+
+- **Atomic block-boundary checkpoints:** Each stream writes `{rel_file, inode, byte_offset, last_block_number, last_block_time}` to `/var/lib/hl-collector/checkpoints/{stream}.json` only **after** every event in a block is acknowledged by Kafka. If delivery fails mid-block, the tailer rewinds to the start of that block and retries (at-least-once delivery, zero dropped events).
+- **Partial lines & crash recovery:** Incomplete lines without `\n` wait for `hl-node` to finish flushing; hard-crash corrupted prefixes followed by valid JSON on the same line are recovered automatically.
+- **Replay deduplication:** Blocks with `block_number <= last_block_number` are skipped.
+- **Pruned-file recovery:** If a saved file was pruned while offline, the tailer scans available hourly files chronologically, O(1) fast-skipping files whose tail `block_number <= last_block_number`.
+- **Hourly rollover:** Drains the active file and waits `HL_ROLLOVER_GRACE_SECONDS` (default `2.0s`) of quiet EOF before stepping sequentially to the next hourly file.
+- **Gap detection:** Logs a warning and increments `hl_collector_block_time_gaps_total` when `block_time - prev_block_time > HL_GAP_WARN_SECONDS` (default `15s`).
+
+## Configuration (Environment Variables)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | `<KAFKA_BOOTSTRAP_SERVERS>` *(required)* | Comma-separated Kafka broker addresses |
+| `KAFKA_CLIENT_ID` | `hyperliquid-collector` | Base Kafka client ID (`-<stream>` appended) |
+| `KAFKA_TOPIC_CONCERNED_USERS` | `hl_user_addresses` | Input topic delivering watched user addresses |
+| `KAFKA_TOPIC_FILLS` | `hl_trade_fills` | Output topic for matched fill events |
+| `KAFKA_TOPIC_ORDER_STATUSES` | `hl_order_statuses` | Output topic for matched order status events |
+| `KAFKA_TOPIC_MISC_EVENTS` | `hl_misc_events` | Output topic for matched misc/ledger events |
+| `KAFKA_ACKS` | `all` | Kafka producer `acks` setting |
+| `KAFKA_COMPRESSION_TYPE` | `lz4` | Kafka producer compression (`lz4`, `zstd`, `snappy`, `none`) |
+| `KAFKA_MESSAGE_MAX_BYTES` | `10485760` | Producer max message size in bytes |
+| `KAFKA_ENABLE_IDEMPOTENCE` | `true` | Enable idempotent Kafka producer |
+| `KAFKA_SECURITY_PROTOCOL` | `PLAINTEXT` | Optional auth (`PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL`) |
+| `KAFKA_SASL_MECHANISM` | *(empty)* | Optional SASL mechanism |
+| `KAFKA_SASL_USERNAME` | *(empty)* | Optional SASL username |
+| `KAFKA_SASL_PASSWORD` | *(empty)* | Optional SASL password |
+| `KAFKA_SSL_CA_LOCATION` | *(empty)* | Optional CA cert path |
+| `HL_FILTER_ENABLED` | `true` | Filter by concerned users (`false` emits all events with a user address) |
+| `HL_ADDRESS_BOOTSTRAP_TIMEOUT_SECONDS` | `60.0` | Max wait for initial `hl_user_addresses` catch-up |
+| `HL_DATA_DIR` | `/home/hluser/hl/data` | Mounted HyperCore data directory |
+| `HL_CHECKPOINT_DIR` | `/var/lib/hl-collector/checkpoints` | Persistent checkpoint & watched-users directory (root EBS) |
+| `HL_STREAMS` | `fills,order_statuses,misc_events` | Comma-separated streams to enable |
+| `HL_START_MODE` | `latest` | Initial cursor when no checkpoint exists (`latest` or `earliest`) |
+| `HL_BATCH_MAX_MESSAGES` | `500` | Max events per producer flush cycle |
+| `HL_CHECKPOINT_SAVE_INTERVAL_SECONDS` | `5.0` | Periodic save interval when blocks are filtered out |
+| `HL_ROLLOVER_GRACE_SECONDS` | `2.0` | Quiet-EOF wait before switching to next hour file |
+| `HL_GAP_WARN_SECONDS` | `15.0` | Warn threshold for `block_time` jumps |
+| `HL_METRICS_PORT` | `9108` | HTTP port for `/metrics` (Prometheus) and `/healthz` |
+| `HL_LOG_LEVEL` | `INFO` | Python log level |
+
+## Running on `hyper-s3`
+
+```bash
+mkdir -p /var/lib/hl-collector/checkpoints
+chown -R 10000:10000 /var/lib/hl-collector
+
+KAFKA_BOOTSTRAP_SERVERS=<broker1:9092,broker2:9092> \
+  docker compose -f compose.hyper-s3.yml up -d --build
+```
+
+Check health and Prometheus metrics:
+
+```bash
+curl -s http://localhost:9108/healthz
+curl -s http://localhost:9108/metrics
+```
+
+## Running Unit Tests
+
+```bash
+python3 -m unittest discover -s collector/tests -t . -v
+```

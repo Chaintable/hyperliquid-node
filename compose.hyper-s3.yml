@@ -1,0 +1,81 @@
+networks:
+  hyperliquid:
+    ipam:
+      driver: default
+      config:
+        - subnet: 10.17.89.0/24
+
+services:
+  node:
+    networks:
+      - hyperliquid
+    stop_grace_period: 5m
+    deploy:
+      resources:
+        limits:
+          cpus: '6'
+          memory: '56G'
+    restart: unless-stopped
+    build: .
+    entrypoint: "/home/hluser/hl-visor"
+    ports:
+      - 8545:3001
+      - 4001:4001
+      - 4002:4002
+    environment:
+      - RUST_BACKTRACE=full
+    command:
+      - run-non-validator
+      - --replica-cmds-style
+      - recent-actions
+      - --serve-eth-rpc
+      - --serve-info
+      - --write-fills
+      - --write-order-statuses
+      - --write-misc-events
+      - --batch-by-block
+      - --disable-output-file-buffering
+    volumes:
+      - /data/hyper:/home/hluser/hl
+      - ./override_gossip_config.json:/home/hluser/override_gossip_config.json
+
+  pruner:
+    networks:
+      - hyperliquid
+    restart: unless-stopped
+    build: ./pruner
+    volumes:
+      - /data/hyper:/home/hluser/hl
+
+  collector:
+    networks:
+      - hyperliquid
+    restart: unless-stopped
+    stop_grace_period: 30s
+    build: ./collector
+    ports:
+      - 9108:9108
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: '2G'
+    environment:
+      # Replace <KAFKA_BOOTSTRAP_SERVERS> with real broker addresses before deployment.
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-<KAFKA_BOOTSTRAP_SERVERS>}
+      - KAFKA_CLIENT_ID=${KAFKA_CLIENT_ID:-hyper-s3-collector}
+      - KAFKA_TOPIC_CONCERNED_USERS=${KAFKA_TOPIC_CONCERNED_USERS:-hl_user_addresses}
+      - KAFKA_TOPIC_FILLS=${KAFKA_TOPIC_FILLS:-hl_trade_fills}
+      - KAFKA_TOPIC_ORDER_STATUSES=${KAFKA_TOPIC_ORDER_STATUSES:-hl_order_statuses}
+      - KAFKA_TOPIC_MISC_EVENTS=${KAFKA_TOPIC_MISC_EVENTS:-hl_misc_events}
+      - KAFKA_COMPRESSION_TYPE=${KAFKA_COMPRESSION_TYPE:-lz4}
+      - KAFKA_MESSAGE_MAX_BYTES=${KAFKA_MESSAGE_MAX_BYTES:-10485760}
+      - HL_FILTER_ENABLED=${HL_FILTER_ENABLED:-true}
+      - HL_DATA_DIR=/home/hluser/hl/data
+      - HL_CHECKPOINT_DIR=/var/lib/hl-collector/checkpoints
+      - HL_START_MODE=${HL_START_MODE:-latest}
+      - HL_LOG_LEVEL=${HL_LOG_LEVEL:-INFO}
+    volumes:
+      - /data/hyper/data:/home/hluser/hl/data:ro
+      # Keep checkpoints & watched_users.json on root EBS (not ephemeral NVMe /data).
+      - /var/lib/hl-collector/checkpoints:/var/lib/hl-collector/checkpoints
