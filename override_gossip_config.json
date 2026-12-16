@@ -1,7 +1,7 @@
 {
     "root_node_ips":
       [
-        {"Ip": "79.127.159.174"}
+        {"Ip": "172.20.194.214"}
       ],
       "try_new_peers": false,
       "chain": "Mainnet"
