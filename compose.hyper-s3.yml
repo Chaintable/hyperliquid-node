@@ -77,5 +77,5 @@ services:
       - HL_LOG_LEVEL=${HL_LOG_LEVEL:-INFO}
     volumes:
       - /data/hyper/data:/home/hluser/hl/data:ro
-      # Keep checkpoints & watched_users.json on root EBS (not ephemeral NVMe /data).
-      - /var/lib/hl-collector/checkpoints:/var/lib/hl-collector/checkpoints
+      # Keep outside /data/hyper/data so pruner does not delete checkpoints/watched_users.json.
+      - /data/hyper/collector-checkpoints:/var/lib/hl-collector/checkpoints

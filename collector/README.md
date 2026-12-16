@@ -95,7 +95,7 @@ On startup, the collector uses **direct partition assignment** (`assign()`, no b
 | `HL_FILTER_ENABLED` | `true` | Filter by concerned users (`false` emits all events with a user address) |
 | `HL_ADDRESS_BOOTSTRAP_TIMEOUT_SECONDS` | `60.0` | Max wait for initial `hl_user_addresses` catch-up |
 | `HL_DATA_DIR` | `/home/hluser/hl/data` | Mounted HyperCore data directory |
-| `HL_CHECKPOINT_DIR` | `/var/lib/hl-collector/checkpoints` | Persistent checkpoint & watched-users directory (root EBS) |
+| `HL_CHECKPOINT_DIR` | `/var/lib/hl-collector/checkpoints` | Checkpoint & watched-users directory (mounted from `/data/hyper/collector-checkpoints`) |
 | `HL_STREAMS` | `fills,order_statuses,misc_events` | Comma-separated streams to enable |
 | `HL_START_MODE` | `latest` | Initial cursor when no checkpoint exists (`latest` or `earliest`) |
 | `HL_BATCH_MAX_MESSAGES` | `500` | Max events per producer flush cycle |
@@ -108,8 +108,8 @@ On startup, the collector uses **direct partition assignment** (`assign()`, no b
 ## Running on `hyper-s3`
 
 ```bash
-mkdir -p /var/lib/hl-collector/checkpoints
-chown -R 10000:10000 /var/lib/hl-collector
+mkdir -p /data/hyper/collector-checkpoints
+chown -R 10000:10000 /data/hyper
 
 KAFKA_BOOTSTRAP_SERVERS=<broker1:9092,broker2:9092> \
   docker compose -f compose.hyper-s3.yml up -d --build
