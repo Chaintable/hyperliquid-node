@@ -77,8 +77,9 @@ On startup, the collector uses **direct partition assignment** (`assign()`, no b
 
 | Variable | Default | Description |
 |---|---|---|
-| `KAFKA_BOOTSTRAP_SERVERS` | `<KAFKA_BOOTSTRAP_SERVERS>` *(required)* | Comma-separated Kafka broker addresses |
+| `KAFKA_BOOTSTRAP_SERVERS` | `b-1.rabbyhyperliquidt.p70vo0.c4.kafka.ap-northeast-1.amazonaws.com:9098,b-2...` | MSK SASL/IAM bootstrap brokers (port `9098`) |
 | `KAFKA_CLIENT_ID` | `hyperliquid-collector` | Base Kafka client ID (`-<stream>` appended) |
+| `KAFKA_ADDRESS_GROUP_ID` | `hl_user_addresses_group` | Local `group.id` aligned with `msk-hl-user-addresses-consumer` |
 | `KAFKA_TOPIC_CONCERNED_USERS` | `hl_user_addresses` | Input topic delivering watched user addresses |
 | `KAFKA_TOPIC_FILLS` | `hl_trade_fills` | Output topic for matched fill events |
 | `KAFKA_TOPIC_ORDER_STATUSES` | `hl_order_statuses` | Output topic for matched order status events |
@@ -87,8 +88,9 @@ On startup, the collector uses **direct partition assignment** (`assign()`, no b
 | `KAFKA_COMPRESSION_TYPE` | `lz4` | Kafka producer compression (`lz4`, `zstd`, `snappy`, `none`) |
 | `KAFKA_MESSAGE_MAX_BYTES` | `10485760` | Producer max message size in bytes |
 | `KAFKA_ENABLE_IDEMPOTENCE` | `true` | Enable idempotent Kafka producer |
-| `KAFKA_SECURITY_PROTOCOL` | `PLAINTEXT` | Optional auth (`PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL`) |
-| `KAFKA_SASL_MECHANISM` | *(empty)* | Optional SASL mechanism |
+| `KAFKA_SECURITY_PROTOCOL` | `SASL_SSL` | Security protocol (`SASL_SSL` for MSK IAM port `9098`) |
+| `KAFKA_SASL_MECHANISM` | `AWS_MSK_IAM` | Translates automatically to `OAUTHBEARER` + `aws-msk-iam-sasl-signer-python` |
+| `KAFKA_AWS_REGION` | `ap-northeast-1` | AWS region for MSK IAM token signing (via IMDSv2 hop limit 2) |
 | `KAFKA_SASL_USERNAME` | *(empty)* | Optional SASL username |
 | `KAFKA_SASL_PASSWORD` | *(empty)* | Optional SASL password |
 | `KAFKA_SSL_CA_LOCATION` | *(empty)* | Optional CA cert path |
@@ -111,8 +113,8 @@ On startup, the collector uses **direct partition assignment** (`assign()`, no b
 mkdir -p /data/hyper/collector-checkpoints
 chown -R 10000:10000 /data/hyper
 
-KAFKA_BOOTSTRAP_SERVERS=<broker1:9092,broker2:9092> \
-  docker compose -f compose.hyper-s3.yml up -d --build
+# Uses hyper-s3's IMDSv2 IAM profile (rabby-hyperliquid-trading-data-ec2) for MSK SASL/IAM auth.
+docker compose -f compose.hyper-s3.yml up -d --build
 ```
 
 Check health and Prometheus metrics:

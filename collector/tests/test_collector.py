@@ -627,10 +627,16 @@ class CollectorUnitTests(unittest.TestCase):
         self.assertEqual([m.block_number for m in pub.published], [1101])
         self.assertEqual(cp_store.load("fills").last_block_number, 1101)
 
-    def test_env_config_real_topic_defaults_and_broker_placeholder_validation(self) -> None:
-        # Default config has real topic names, but broker placeholder must still fail validation.
+    def test_env_config_real_defaults_msk_iam_and_placeholder_validation(self) -> None:
+        # Default config uses the real MSK IAM bootstrap + topics and passes validation.
         with mock.patch.dict(os.environ, {}, clear=True):
             default_cfg = load_config_from_env()
+        validate_runtime_config(default_cfg)
+        self.assertIn("9098", default_cfg.kafka.bootstrap_servers)
+        self.assertEqual(default_cfg.kafka.security_protocol, "SASL_SSL")
+        self.assertEqual(default_cfg.kafka.sasl_mechanism, "AWS_MSK_IAM")
+        self.assertEqual(default_cfg.kafka.aws_region, "ap-northeast-1")
+        self.assertEqual(default_cfg.kafka.address_group_id, "hl_user_addresses_group")
         self.assertEqual(default_cfg.concerned_users_topic, DEFAULT_TOPIC_CONCERNED_USERS)
         self.assertEqual(
             [(s.name, s.topic) for s in default_cfg.streams],
@@ -640,18 +646,25 @@ class CollectorUnitTests(unittest.TestCase):
                 ("misc_events", DEFAULT_TOPIC_MISC_EVENTS),
             ],
         )
-        with self.assertRaises(ValueError) as ctx:
-            validate_runtime_config(default_cfg)
-        self.assertIn("KAFKA_BOOTSTRAP_SERVERS", str(ctx.exception))
-        self.assertNotIn("KAFKA_TOPIC_CONCERNED_USERS", str(ctx.exception))
 
-        # Setting real broker passes validation with default topic names.
+        # AWS_MSK_IAM translates to librdkafka OAUTHBEARER + oauth_cb.
+        prod_dict = default_cfg.kafka.to_librdkafka_dict()
+        cons_dict = default_cfg.kafka.to_librdkafka_consumer_dict()
+        self.assertEqual(prod_dict["security.protocol"], "SASL_SSL")
+        self.assertEqual(prod_dict["sasl.mechanism"], "OAUTHBEARER")
+        self.assertTrue(callable(prod_dict["oauth_cb"]))
+        self.assertEqual(cons_dict["sasl.mechanism"], "OAUTHBEARER")
+        self.assertEqual(cons_dict["group.id"], "hl_user_addresses_group")
+        self.assertTrue(callable(cons_dict["oauth_cb"]))
+
+        # Explicit placeholder value must fail runtime validation.
         with mock.patch.dict(
-            os.environ, {"KAFKA_BOOTSTRAP_SERVERS": "k1:9092,k2:9092"}, clear=True
+            os.environ, {"KAFKA_BOOTSTRAP_SERVERS": "<KAFKA_BOOTSTRAP_SERVERS>"}, clear=True
         ):
-            cfg = load_config_from_env()
-        validate_runtime_config(cfg)
-        self.assertEqual(cfg.kafka.bootstrap_servers, "k1:9092,k2:9092")
+            bad_cfg = load_config_from_env()
+        with self.assertRaises(ValueError) as ctx:
+            validate_runtime_config(bad_cfg)
+        self.assertIn("KAFKA_BOOTSTRAP_SERVERS", str(ctx.exception))
 
     def test_parse_block_line_rejects_bool_block_number(self) -> None:
         self.assertIsNone(parse_block_line(b'{"block_number":true,"events":[]}\n'))

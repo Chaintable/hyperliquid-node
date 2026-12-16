@@ -61,9 +61,12 @@ services:
           cpus: '2'
           memory: '2G'
     environment:
-      # Replace <KAFKA_BOOTSTRAP_SERVERS> with real broker addresses before deployment.
-      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-<KAFKA_BOOTSTRAP_SERVERS>}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-b-1.rabbyhyperliquidt.p70vo0.c4.kafka.ap-northeast-1.amazonaws.com:9098,b-2.rabbyhyperliquidt.p70vo0.c4.kafka.ap-northeast-1.amazonaws.com:9098}
+      - KAFKA_SECURITY_PROTOCOL=${KAFKA_SECURITY_PROTOCOL:-SASL_SSL}
+      - KAFKA_SASL_MECHANISM=${KAFKA_SASL_MECHANISM:-AWS_MSK_IAM}
+      - KAFKA_AWS_REGION=${KAFKA_AWS_REGION:-ap-northeast-1}
       - KAFKA_CLIENT_ID=${KAFKA_CLIENT_ID:-hyper-s3-collector}
+      - KAFKA_ADDRESS_GROUP_ID=${KAFKA_ADDRESS_GROUP_ID:-hl_user_addresses_group}
       - KAFKA_TOPIC_CONCERNED_USERS=${KAFKA_TOPIC_CONCERNED_USERS:-hl_user_addresses}
       - KAFKA_TOPIC_FILLS=${KAFKA_TOPIC_FILLS:-hl_trade_fills}
       - KAFKA_TOPIC_ORDER_STATUSES=${KAFKA_TOPIC_ORDER_STATUSES:-hl_order_statuses}

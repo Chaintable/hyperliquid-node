@@ -264,25 +264,7 @@ class KafkaAddressConsumer:
     def _build_consumer(self):
         from confluent_kafka import Consumer
 
-        cfg: dict[str, object] = {
-            "bootstrap.servers": self._kafka_config.bootstrap_servers,
-            "client.id": f"{self._kafka_config.client_id}-address-consumer",
-            # librdkafka validates group.id locally even when using manual assign()
-            # without subscribe() or commit(); no broker-side consumer group is created.
-            "group.id": f"{self._kafka_config.client_id}-address-direct",
-            "enable.auto.commit": False,
-            "auto.offset.reset": "earliest",
-            "security.protocol": self._kafka_config.security_protocol,
-        }
-        if self._kafka_config.sasl_mechanism:
-            cfg["sasl.mechanism"] = self._kafka_config.sasl_mechanism
-        if self._kafka_config.sasl_username:
-            cfg["sasl.username"] = self._kafka_config.sasl_username
-        if self._kafka_config.sasl_password:
-            cfg["sasl.password"] = self._kafka_config.sasl_password
-        if self._kafka_config.ssl_ca_location:
-            cfg["ssl.ca.location"] = self._kafka_config.ssl_ca_location
-        return Consumer(cfg)
+        return Consumer(self._kafka_config.to_librdkafka_consumer_dict())
 
     def bootstrap(self) -> None:
         """Assign all partitions and catch up to current high watermarks before tailers start."""
