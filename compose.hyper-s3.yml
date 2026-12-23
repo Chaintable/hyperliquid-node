@@ -1,0 +1,89 @@
+networks:
+  hyperliquid:
+    ipam:
+      driver: default
+      config:
+        - subnet: 10.17.89.0/24
+
+services:
+  node:
+    networks:
+      - hyperliquid
+    stop_grace_period: 5m
+    deploy:
+      resources:
+        limits:
+          cpus: '6'
+          memory: '56G'
+    restart: unless-stopped
+    build: .
+    entrypoint: "/home/hluser/hl-visor"
+    ports:
+      - 8545:3001
+      - 4001:4001
+      - 4002:4002
+    environment:
+      - RUST_BACKTRACE=full
+    command:
+      - run-non-validator
+      - --replica-cmds-style
+      - recent-actions
+      - --serve-eth-rpc
+      - --serve-info
+      - --write-fills
+      - --write-order-statuses
+      - --write-misc-events
+      - --batch-by-block
+      - --disable-output-file-buffering
+    volumes:
+      - /data/hyper:/home/hluser/hl
+      - ./override_gossip_config.json:/home/hluser/override_gossip_config.json
+
+  pruner:
+    networks:
+      - hyperliquid
+    restart: unless-stopped
+    build: ./pruner
+    environment:
+      # Run twice daily (03:00 & 15:00 UTC); keep 12-24h of order_statuses (~23 GB/h) and 24-36h of other data.
+      - PRUNE_CRON=0 3,15 * * *
+      - PRUNE_HOURS=24
+      - ORDER_STATUSES_PRUNE_HOURS=12
+    volumes:
+      - /data/hyper:/home/hluser/hl
+
+  collector:
+    networks:
+      - hyperliquid
+    restart: unless-stopped
+    stop_grace_period: 30s
+    build: ./collector
+    ports:
+      - 9108:9108
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: '2G'
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-b-1.rabbyhyperliquidt.p70vo0.c4.kafka.ap-northeast-1.amazonaws.com:9098,b-2.rabbyhyperliquidt.p70vo0.c4.kafka.ap-northeast-1.amazonaws.com:9098}
+      - KAFKA_SECURITY_PROTOCOL=${KAFKA_SECURITY_PROTOCOL:-SASL_SSL}
+      - KAFKA_SASL_MECHANISM=${KAFKA_SASL_MECHANISM:-AWS_MSK_IAM}
+      - KAFKA_AWS_REGION=${KAFKA_AWS_REGION:-ap-northeast-1}
+      - KAFKA_CLIENT_ID=${KAFKA_CLIENT_ID:-hyper-s3-collector}
+      - KAFKA_ADDRESS_GROUP_ID=${KAFKA_ADDRESS_GROUP_ID:-hl_user_addresses_group}
+      - KAFKA_TOPIC_CONCERNED_USERS=${KAFKA_TOPIC_CONCERNED_USERS:-hl_user_addresses}
+      - KAFKA_TOPIC_FILLS=${KAFKA_TOPIC_FILLS:-hl_trade_fills}
+      - KAFKA_TOPIC_ORDER_STATUSES=${KAFKA_TOPIC_ORDER_STATUSES:-hl_order_statuses}
+      - KAFKA_TOPIC_MISC_EVENTS=${KAFKA_TOPIC_MISC_EVENTS:-hl_misc_events}
+      - KAFKA_COMPRESSION_TYPE=${KAFKA_COMPRESSION_TYPE:-lz4}
+      - KAFKA_MESSAGE_MAX_BYTES=${KAFKA_MESSAGE_MAX_BYTES:-10485760}
+      - HL_FILTER_ENABLED=${HL_FILTER_ENABLED:-true}
+      - HL_DATA_DIR=/home/hluser/hl/data
+      - HL_CHECKPOINT_DIR=/var/lib/hl-collector/checkpoints
+      - HL_START_MODE=${HL_START_MODE:-latest}
+      - HL_LOG_LEVEL=${HL_LOG_LEVEL:-INFO}
+    volumes:
+      - /data/hyper/data:/home/hluser/hl/data:ro
+      # Keep outside /data/hyper/data so pruner does not delete checkpoints/watched_users.json.
+      - /data/hyper/collector-checkpoints:/var/lib/hl-collector/checkpoints
